@@ -608,6 +608,15 @@ const ST = { me: null, day: null, floors: [], rooms: [], users: [], fday: [], rm
 const DRAFT = {};
 let unsubs = [], unsubDay = [], pendingRender = false, ctxDay = null;
 
+const ORD = ['الارضي', 'الأرضي', 'الاول', 'الأول', 'الثاني', 'الثالث', 'الرابع', 'الخامس', 'السادس', 'السابع', 'الثامن', 'التاسع', 'العاشر'];
+const ORDV = [0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+function floorRank(name) {
+  const n = normDigits(String(name));
+  const m = n.match(/\d+/); if (m) return parseInt(m[0], 10);
+  if (/القبو|السرداب|البدروم/.test(n)) return -1;
+  for (let i = 0; i < ORD.length; i++) if (n.indexOf(ORD[i]) >= 0) return ORDV[i];
+  return 1000;
+}
 const natural = (a, b) => normDigits(a).localeCompare(normDigits(b), 'ar', { numeric: true });
 const dayId = () => (ST.day ? ST.day.id : null);
 const floorName = (id) => { const f = ST.floors.find((x) => x.id === id); return f ? f.name : '—'; };
@@ -634,7 +643,7 @@ function listenDay() {
 }
 function startListeners() {
   stopAll();
-  unsubs.push(S.listen(C.floors, [], (l) => { ST.floors = l.sort((a, b) => a.order - b.order); if (!ST.floor || !ST.floors.some((f) => f.id === ST.floor)) ST.floor = ST.floors[0] ? ST.floors[0].id : null; safeRender(); }));
+  unsubs.push(S.listen(C.floors, [], (l) => { ST.floors = l.sort((a, b) => floorRank(a.name) - floorRank(b.name) || a.order - b.order); if (!ST.floor || !ST.floors.some((f) => f.id === ST.floor)) ST.floor = ST.floors[0] ? ST.floors[0].id : null; safeRender(); }));
   unsubs.push(S.listen(C.rooms, [], (l) => { ST.rooms = l; safeRender(); }));
   unsubs.push(S.listen(C.meta, [], (l) => {
     const m = l.find((x) => x.id === 'day'), d = m ? { id: m.dayId, startedAt: m.startedAt, by: m.by } : null;
@@ -792,13 +801,15 @@ VIEWS.today = () => {
   return h;
 };
 
+let delMode = false;
 VIEWS.setup = () => {
-  let h = '<div class="card"><h3>إضافة طابق</h3><div class="row"><input class="grow" data-d="nf" id="nf" value="' + esc(dv('nf', '')) + '" placeholder="اسم الطابق"><button class="btn primary" type="button" id="addFloor">إضافة</button></div></div>';
+  let h = '<div class="card"><h3>إضافة طابق</h3><div class="row"><input class="grow" data-d="nf" id="nf" value="' + esc(dv('nf', '')) + '" placeholder="اسم الطابق (مثلاً: الطابق الأول)"><button class="btn primary" type="button" id="addFloor">إضافة</button></div><div class="muted sm">الطوابق تترتب تصاعدياً تلقائياً حسب الرقم أو الاسم (الأرضي، الأول، الثاني...)</div></div>';
+  h += '<div class="row"><button class="btn' + (delMode ? ' danger fill' : '') + ' grow" type="button" id="delModeBtn">' + (delMode ? 'إنهاء وضع الحذف' : 'وضع حذف الغرف') + '</button></div>';
   ST.floors.forEach((f) => {
     const rooms = roomsOf(f.id);
     h += '<div class="card"><div class="row"><h3 class="grow">' + esc(f.name) + ' <span class="muted sm">(' + rooms.length + ' غرفة)</span></h3><button class="btn" type="button" data-rf="' + f.id + '">تعديل</button><button class="btn danger" type="button" data-df="' + f.id + '">حذف</button></div>' +
-      '<div class="pills">' + rooms.map((r) => '<button type="button" class="pill btnp" data-room="' + r.id + '">' + esc(r.number) + '</button>').join('') + '</div>' +
-      '<div class="row"><input class="grow" id="nr' + f.id + '" data-d="nr' + f.id + '" value="' + esc(dv('nr' + f.id, '')) + '" placeholder="رقم الغرفة"><button class="btn primary" type="button" data-ar="' + f.id + '">إضافة غرفة</button></div>' +
+      '<div class="map' + (delMode ? ' del' : '') + '">' + rooms.map((r) => '<button type="button" class="tile" data-room="' + r.id + '">' + esc(r.number) + (delMode ? '<i>✕</i>' : '') + '</button>').join('') +
+      '<button type="button" class="tile add" data-addtile="' + f.id + '">+</button></div>' +
       '<details><summary>إضافة عدة غرف دفعة وحدة</summary><div class="grid3"><label>من' + numIn('rf' + f.id, '') + '</label><label>إلى' + numIn('rt' + f.id, '') + '</label><label>بادئة (اختياري)<input data-d="rp' + f.id + '" value="' + esc(dv('rp' + f.id, '')) + '"></label></div><button class="btn" type="button" data-arr="' + f.id + '">إضافة المدى</button></details></div>';
   });
   if (!ST.floors.length) h += '<div class="empty">ماكو طوابق. اكتب اسم أول طابق وأضفه</div>';
@@ -862,6 +873,10 @@ document.addEventListener('click', async (e) => {
     const n = await ask('تعديل اسم الطابق', 'الاسم', floorName(el.dataset.rf)); if (n !== null) await run(el, () => OPS.renameFloor(el.dataset.rf, n), 'تم التعديل');
   } else if (el.dataset.df) {
     if (await confirmBox({ title: 'حذف طابق', text: 'حذف «' + esc(floorName(el.dataset.df)) + '»؟ لا يُحذف إذا فيه غرف.', ok: 'حذف', danger: true })) await run(el, () => OPS.deleteFloor(el.dataset.df), 'تم الحذف');
+  } else if (el.id === 'delModeBtn') { delMode = !delMode; render();
+  } else if (el.dataset.addtile) {
+    const f = el.dataset.addtile, n = await ask('إضافة غرفة إلى ' + floorName(f), 'رقم الغرفة', '');
+    if (n !== null) await run(el, () => OPS.addRoom(f, n), 'تمت إضافة الغرفة');
   } else if (el.dataset.ar) {
     const f = el.dataset.ar, ok = await run(el, () => OPS.addRoom(f, dv('nr' + f, '')), 'تمت إضافة الغرفة'); if (ok) { delete DRAFT['nr' + f]; render(); }
   } else if (el.dataset.arr) {
@@ -870,6 +885,7 @@ document.addEventListener('click', async (e) => {
     if (r && r.added !== undefined) { toast('أُضيفت ' + r.added + ' غرفة' + (r.skipped ? ' (تخطي ' + r.skipped + ' مكررة)' : ''), 'ok'); ['rf', 'rt', 'rp'].forEach((p) => delete DRAFT[p + f]); render(); }
   } else if (el.dataset.room) {
     const r = roomOf(el.dataset.room); if (!r) return;
+    if (delMode) { if (await confirmBox({ title: 'حذف الغرفة ' + r.number, text: 'تنحذف الغرفة من ' + esc(floorName(r.floorId)) + '.', ok: 'حذف', danger: true })) await run(el, () => OPS.deleteRoom(r.id, d), 'تم الحذف'); return; }
     openSheet(sheetHead('غرفة ' + r.number) + '<div class="row"><button class="btn grow" id="rrn" type="button">تغيير الرقم</button><button class="btn danger grow" id="rrd" type="button">حذف الغرفة</button></div>'); wireSheet();
     $('rrn').onclick = async () => { const n = await ask('رقم الغرفة', 'الرقم', r.number); if (n !== null && (await run($('rrn'), () => OPS.renameRoom(r.id, n), 'تم التعديل'))) closeSheet(); };
     $('rrd').onclick = async () => { if (await confirmBox({ title: 'حذف الغرفة ' + r.number, text: 'تنحذف الغرفة نهائياً.', ok: 'حذف', danger: true }) && (await run($('rrd'), () => OPS.deleteRoom(r.id, d), 'تم الحذف'))) closeSheet(); };
