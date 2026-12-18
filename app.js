@@ -56,6 +56,7 @@ const ERR = {
   'empty-name': 'اكتب الاسم',
   'bad-number': 'اكتب رقم صحيح (صفر أو أكثر)',
   'leaving-over': 'عدد المغادرين أكثر من عدد الراقدين',
+  'mixed-type': 'الغرفة إما غير سفري (ترجع) أو سفري (ما ترجع) بالوجبة الواحدة، مو الاثنين',
   'qty-locked': 'تم تسجيل تسليم لهذه الغرفة. ما تقدر تغيّر الكمية، عدّل حالة التسليم أول',
   'has-delivery': 'الغرفة استلمت وجبات. ما تقدر تستبعدها',
   'excluded': 'الغرفة مستبعدة من هذه الوجبة',
@@ -177,6 +178,7 @@ const NOT_RECEIVED = ['pending', 'none', 'refused', 'unreachable'];
 
 function planReq(rm, reqT, reqN) {
   if (!Number.isInteger(reqT) || !Number.isInteger(reqN) || reqT < 0 || reqN < 0 || reqT > MAX_QTY || reqN > MAX_QTY) throw new AppError('bad-number');
+  if (reqT > 0 && reqN > 0) throw new AppError('mixed-type');
   const v = view(rm);
   if (rm && v.status !== 'pending') throw new AppError('qty-locked');
   const patch = { reqT, reqN };
@@ -444,7 +446,7 @@ function FirebaseAuth(cfg) {
 ERR['stale-day'] = 'تم بدء يوم جديد من جهاز ثاني. حدّث الصفحة';
 ERR['already-setup'] = 'النظام مهيأ من قبل. سجل الدخول';
 ERR['forbidden'] = 'ما عندك صلاحية لهذي العملية';
-ERR['unreturned'] = 'توجد صواني سفري ما رجعت. أكد بكلمة مرور المدير للمتابعة';
+ERR['unreturned'] = 'توجد صواني غير سفري ما رجعت. أكد بكلمة مرور المدير للمتابعة';
 
 function Ops(S, A, getMe) {
   const need = (...roles) => { const m = getMe(); if (!m || roles.indexOf(m.role) < 0) throw new AppError('forbidden'); return m; };
@@ -508,6 +510,38 @@ function Ops(S, A, getMe) {
       });
     },
 
+
+    /* ---- مراحل التشغيل (المدير) ---- */
+    async setFloorSend(dayId, floorId, meal, count, open) {
+      const me = need('manager');
+      if (!Number.isInteger(count) || count < 0 || count > MAX_QTY) throw new AppError('bad-number');
+      await S.tx(async (t) => {
+        await guard(t, dayId);
+        const id = fdKey(dayId, floorId), d = (await t.get(C.fday, id)) || { dayId, floorId, inpatients: 0, leaving: 0 };
+        d['send_' + meal] = count; d['open_' + meal] = !!open;
+        t.set(C.fday, id, Object.assign(d, stamp(me)));
+        lg(t, dayId, me, 'floorsend', MEAL_AR[meal] + ': ' + (open ? 'فتح الطابق، عدد المرضى ' + count : 'إغلاق الطابق'), { f: { floorId, meal } });
+      });
+    },
+    async setEating(dayId, floorId, roomId, meal, on) {
+      const me = need('manager');
+      await S.tx(async (t) => {
+        await guard(t, dayId);
+        const id = rmKey(dayId, roomId, meal); if (!(await t.get(C.rm, id))) throw new AppError('missing');
+        t.update(C.rm, id, Object.assign({ eating: !!on }, stamp(me)));
+        lg(t, dayId, me, 'eating', MEAL_AR[meal] + (on ? ': لم يكمل الأكل بعد' : ': أكمل الأكل'), { f: { floorId, roomId, meal } });
+      });
+    },
+    async undoReturn(dayId, floorId, roomId, meal) {
+      const me = need('manager');
+      await S.tx(async (t) => {
+        await guard(t, dayId);
+        const id = rmKey(dayId, roomId, meal); if (!(await t.get(C.rm, id))) throw new AppError('missing');
+        t.update(C.rm, id, Object.assign({ retT: 0, eating: false }, stamp(me)));
+        lg(t, dayId, me, 'unreturn', MEAL_AR[meal] + ': تراجع عن الإرجاع', { f: { floorId, roomId, meal } });
+      });
+    },
+
     /* ---- المستخدمون ---- */
     async createUser(name, username, pass, role, extra) {
       need('manager'); name = nm(name);
@@ -537,7 +571,7 @@ function Ops(S, A, getMe) {
         const id = rmKey(dayId, roomId, meal), rm = (await t.get(C.rm, id)) || rmBase(dayId, floorId, roomId, meal);
         const p = planReq(rm, reqT, reqN);
         t.set(C.rm, id, Object.assign(rm, p, stamp(me)));
-        lg(t, dayId, me, 'req', MEAL_AR[meal] + ': مطلوب سفري ' + reqT + ' / غير سفري ' + reqN, { f: { floorId, roomId, meal } });
+        lg(t, dayId, me, 'req', MEAL_AR[meal] + ': مطلوب غير سفري ' + reqT + ' / سفري ' + reqN, { f: { floorId, roomId, meal } });
       });
     },
     async setExcluded(dayId, floorId, roomId, meal, excluded, reason) {
@@ -559,7 +593,7 @@ function Ops(S, A, getMe) {
         const id = rmKey(dayId, roomId, meal), rm = await t.get(C.rm, id);
         const p = planPrep(rm, prepT, prepN);
         t.update(C.rm, id, Object.assign(p, stamp(me)));
-        lg(t, dayId, me, 'prep', MEAL_AR[meal] + ': جُهّز سفري ' + prepT + ' / غير سفري ' + prepN, { f: { floorId, roomId, meal } });
+        lg(t, dayId, me, 'prep', MEAL_AR[meal] + ': جُهّز غير سفري ' + prepT + ' / سفري ' + prepN, { f: { floorId, roomId, meal } });
       });
     },
     async deliver(dayId, floorId, roomId, meal, status, delT, delN, note) {
@@ -570,7 +604,7 @@ function Ops(S, A, getMe) {
         const id = rmKey(dayId, roomId, meal), rm = await t.get(C.rm, id);
         const p = planDelivery(rm, status, delT, delN);
         t.update(C.rm, id, Object.assign(p, { note: String(note || '').slice(0, 120) }, stamp(me)));
-        lg(t, dayId, me, 'deliver', MEAL_AR[meal] + ': ' + (p.status === 'pending' ? 'تراجع عن الحالة' : STATUS[p.status].label) + (p.delT + p.delN ? ' (سفري ' + p.delT + ' / غير سفري ' + p.delN + ')' : ''), { f: { floorId, roomId, meal } });
+        lg(t, dayId, me, 'deliver', MEAL_AR[meal] + ': ' + (p.status === 'pending' ? 'تراجع عن الحالة' : STATUS[p.status].label) + (p.delT + p.delN ? ' (غير سفري ' + p.delT + ' / سفري ' + p.delN + ')' : ''), { f: { floorId, roomId, meal } });
       });
     },
     async returnTrays(dayId, floorId, roomId, meal, qty, opId) {
@@ -582,7 +616,7 @@ function Ops(S, A, getMe) {
         const id = rmKey(dayId, roomId, meal), rm = await t.get(C.rm, id);
         const p = planReturn(rm, qty);
         t.update(C.rm, id, Object.assign(p, stamp(me)));
-        lg(t, dayId, me, 'return', MEAL_AR[meal] + ': رجع ' + qty + ' صينية سفري', { opId, f: { floorId, roomId, meal, qty } });
+        lg(t, dayId, me, 'return', MEAL_AR[meal] + ': رجع ' + qty + ' صينية غير سفري', { opId, f: { floorId, roomId, meal, qty } });
         return true;
       });
     },
@@ -649,7 +683,7 @@ function startListeners() {
     const m = l.find((x) => x.id === 'day'), d = m ? { id: m.dayId, startedAt: m.startedAt, by: m.by } : null;
     const changed = (d && d.id) !== (ST.day && ST.day.id);
     ST.day = d || null;
-    if (changed) { Object.keys(DRAFT).forEach((k) => delete DRAFT[k]); ST.rm = []; ST.rmMap = {}; ST.fday = []; ST.fdMap = {}; ST.log = []; listenDay(); }
+    if (changed) {  Object.keys(DRAFT).forEach((k) => delete DRAFT[k]); ST.rm = []; ST.rmMap = {}; ST.fday = []; ST.fdMap = {}; ST.log = []; listenDay(); }
     safeRender();
   }));
   if (ST.me.role === 'manager') unsubs.push(S.listen(C.users, [], (l) => { ST.users = l; safeRender(); }));
@@ -663,7 +697,7 @@ function safeRender() {
 const TABS = {
   manager: [['dash', 'اللوحة'], ['today', 'اليوم'], ['setup', 'الطوابق والغرف'], ['reports', 'التقارير'], ['users', 'المستخدمون'], ['log', 'السجل']],
   kitchen: [['kitchen', 'التحضير'], ['reports', 'التقارير'], ['log', 'السجل']],
-  distributor: [['dist', 'التوزيع'], ['unret', 'سفري لم يرجع']]
+  distributor: [['dist', 'التوزيع'], ['unret', 'غير سفري لم يرجع']]
 };
 function render() {
   const app = $('app');
@@ -734,7 +768,7 @@ const floorChips = (list) => '<div class="chips">' + list.map((f) => '<button ty
 const badge = (st) => '<span class="badge ' + STATUS[st].cls + '">' + STATUS[st].label + '</span>';
 const stat = (l, v, c) => '<div class="stat ' + (c || '') + '"><div class="sv">' + v + '</div><div class="sl">' + l + '</div></div>';
 function totalsCards(t) {
-  return '<div class="stats">' + stat('المطلوب', t.req) + stat('المجهز', t.prep) + stat('الموزع', t.del) + stat('المستلم', t.recv, 'okc') + stat('المتبقي', t.rem, t.rem ? 'warnc' : '') + stat('سفري لم يرجع', t.outT, t.outT ? 'badc' : '') + '</div>';
+  return '<div class="stats">' + stat('المطلوب', t.req) + stat('المجهز', t.prep) + stat('الموزع', t.del) + stat('المستلم', t.recv, 'okc') + stat('المتبقي', t.rem, t.rem ? 'warnc' : '') + stat('غير سفري لم يرجع', t.outT, t.outT ? 'badc' : '') + '</div>';
 }
 /* =====================================================================
    واجهة المدير: اللوحة، اليوم، الطوابق والغرف، المستخدمون، السجل
@@ -748,19 +782,19 @@ function unreturnedList() {
 const outAlert = () => {
   const l = unreturnedList(); if (!l.length) return '';
   const n = l.reduce((s, x) => s + view(x).outT, 0);
-  return '<div class="alert">⚠ يوجد ' + n + ' صينية سفري ما رجعت (' + l.length + ' سجل)</div>';
+  return '<div class="alert">⚠ يوجد ' + n + ' صينية غير سفري ما رجعت (' + l.length + ' سجل)</div>';
 };
 
 VIEWS.dash = () => {
   if (!ST.floors.length) return '<div class="empty">ابدأ بإضافة الطوابق والغرف من تبويب «الطوابق والغرف»</div>';
   let h = outAlert();
-  h += '<h3>كل الوجبات</h3><div class="scroll"><table><thead><tr><th>الوجبة</th><th>المطلوب</th><th>المجهز</th><th>الموزع</th><th>المستلم</th><th>المتبقي</th><th>سفري لم يرجع</th></tr></thead><tbody>';
+  h += '<h3>كل الوجبات</h3><div class="scroll"><table><thead><tr><th>الوجبة</th><th>المطلوب</th><th>المجهز</th><th>الموزع</th><th>المستلم</th><th>المتبقي</th><th>غير سفري لم يرجع</th></tr></thead><tbody>';
   MEALS.forEach((m) => { const t = allCounted(m); h += '<tr><td><b>' + MEAL_AR[m] + '</b></td><td>' + t.req + '</td><td>' + t.prep + '</td><td>' + t.del + '</td><td>' + t.recv + '</td><td>' + t.rem + '</td><td>' + t.outT + '</td></tr>'; });
   h += '</tbody></table></div>';
   h += '<h3>تفاصيل وجبة</h3>' + mealTabs();
   const t = allCounted(ST.meal);
   h += totalsCards(t);
-  h += '<div class="stats">' + stat('سفري مطلوب', t.reqT) + stat('سفري موزع', t.delT) + stat('سفري راجع', t.retT) + stat('غير سفري مطلوب', t.reqN) + stat('غير سفري موزع', t.delN) + '</div>';
+  h += '<div class="stats">' + stat('غير سفري مطلوب', t.reqT) + stat('غير سفري موزع', t.delT) + stat('غير سفري راجع', t.retT) + stat('سفري مطلوب', t.reqN) + stat('سفري موزع', t.delN) + '</div>';
   h += '<div class="scroll"><table><thead><tr><th>الطابق</th><th>راقدين</th><th>مغادرين</th><th>المطلوب</th><th>المجهز</th><th>الموزع</th><th>المتبقي</th><th>التقدم</th></tr></thead><tbody>';
   ST.floors.forEach((f) => {
     const d = fdOf(f.id), s = allCounted(ST.meal, f.id), p = s.req ? Math.round((s.del / s.req) * 100) : 0;
@@ -776,6 +810,8 @@ VIEWS.dash = () => {
   return h;
 };
 
+const tyOf = (key, v) => { const d = DRAFT['ty' + key]; return d || (v.reqN > 0 && v.reqT === 0 ? 'N' : 'T'); };
+const tySeg = (key, cur, dis) => '<div class="seg two"><button type="button" class="' + (cur === 'T' ? 'on ok' : '') + '" data-ty="T" data-tk="' + key + '"' + (dis ? ' disabled' : '') + '>غير سفري (ترجع)</button><button type="button" class="' + (cur === 'N' ? 'on warn' : '') + '" data-ty="N" data-tk="' + key + '"' + (dis ? ' disabled' : '') + '>سفري (ما ترجع)</button></div>';
 VIEWS.today = () => {
   if (!ST.floors.length) return '<div class="empty">أضف الطوابق والغرف أول</div>';
   const fid = ST.floor, rooms = roomsOf(fid), d = fdOf(fid);
@@ -783,16 +819,16 @@ VIEWS.today = () => {
   h += '<div class="card"><h3>بيانات الطابق اليوم (معلومات إدارية فقط)</h3><div class="grid2"><label>الراقدين حالياً' + numIn('inp' + fid, d.inpatients) + '</label><label>المغادرين قبل الغداء' + numIn('lv' + fid, d.leaving) + '</label></div><button class="btn primary" type="button" id="saveFd">حفظ</button>' +
     (d.byName ? '<div class="muted sm">آخر تعديل: ' + esc(d.byName) + ' · ' + fmtTime(d.ts) + '</div>' : '') + '</div>';
   h += '<h3>كميات الوجبات (تُدخل يدوياً)</h3>' + mealTabs();
-  h += '<div class="card"><b>تطبيق كمية على كل غرف الطابق</b><div class="grid2"><label>سفري' + numIn('bT', '0') + '</label><label>غير سفري' + numIn('bN', '0') + '</label></div><button class="btn" type="button" id="bulkReq">تطبيق على الغرف غير المستبعدة</button></div>';
+  h += '<div class="card"><b>تطبيق كمية على كل غرف الطابق</b>' + tySeg('bulk', tyOf('bulk', { reqT: 1, reqN: 0 })) + '<label>العدد لكل غرفة' + numIn('bq', '1') + '</label><button class="btn" type="button" id="bulkReq">تطبيق على الغرف غير المستبعدة</button></div>';
   h += '<input class="search" id="roomSearch" placeholder="بحث عن غرفة" data-d="rs" value="' + esc(dv('rs', '')) + '">';
   const q = normDigits(dv('rs', '')).trim();
   const t = allCounted(ST.meal, fid);
-  h += '<div class="muted sm">مجموع ' + MEAL_AR[ST.meal] + ' لهذا الطابق: ' + t.req + ' (سفري ' + t.reqT + ' / غير سفري ' + t.reqN + ')</div>';
+  h += '<div class="muted sm">مجموع ' + MEAL_AR[ST.meal] + ' لهذا الطابق: ' + t.req + ' (غير سفري ' + t.reqT + ' / سفري ' + t.reqN + ')</div>';
   h += '<div class="rooms">';
   rooms.filter((r) => !q || normDigits(r.number).indexOf(q) >= 0).forEach((r) => {
     const rm = rmOf(r.id, ST.meal), v = view(rm), locked = v.status !== 'pending', k = r.id + ST.meal;
     h += '<div class="room' + (v.excluded ? ' ex' : '') + '"><div class="rh"><b>غرفة ' + esc(r.number) + '</b>' + (v.excluded ? '<span class="badge plain">مستبعدة' + (v.reason ? ': ' + esc(v.reason) : '') + '</span>' : badge(v.status)) + '</div>';
-    if (!v.excluded) h += '<div class="grid2"><label>سفري' + numIn('T' + k, v.reqT, locked ? 'disabled' : '') + '</label><label>غير سفري' + numIn('N' + k, v.reqN, locked ? 'disabled' : '') + '</label></div>';
+    if (!v.excluded) h += tySeg(k, tyOf(k, v), locked) + '<label>العدد' + numIn('q' + k, Math.max(v.reqT, v.reqN), locked ? 'disabled' : '') + '</label>';
     h += '<div class="row">' + (!v.excluded && !locked ? '<button class="btn primary grow" type="button" data-save="' + r.id + '">حفظ</button>' : '') +
       '<button class="btn grow" type="button" data-ex="' + r.id + '">' + (v.excluded ? 'إعادة التفعيل' : 'الغرفة لا تريد ' + MEAL_AR[ST.meal]) + '</button></div></div>';
   });
@@ -850,13 +886,14 @@ document.addEventListener('click', async (e) => {
     const ok = await run(el, () => OPS.setFloorDay(d, fid, toInt(dv('inp' + fid, fdOf(fid).inpatients)), toInt(dv('lv' + fid, fdOf(fid).leaving))), 'تم الحفظ');
     if (ok) { delete DRAFT['inp' + fid]; delete DRAFT['lv' + fid]; render(); }
   } else if (el.dataset.save) {
-    const rid = el.dataset.save, k = rid + ST.meal, rm = rmOf(rid, ST.meal), v = view(rm);
-    const ok = await run(el, () => OPS.setReq(d, fid, rid, ST.meal, toInt(dv('T' + k, v.reqT)), toInt(dv('N' + k, v.reqN))), 'تم حفظ الكمية');
-    if (ok) { delete DRAFT['T' + k]; delete DRAFT['N' + k]; render(); }
+    const rid = el.dataset.save, k = rid + ST.meal, v = view(rmOf(rid, ST.meal)), ty = tyOf(k, v), q = toInt(dv('q' + k, Math.max(v.reqT, v.reqN)));
+    const ok = await run(el, () => OPS.setReq(d, fid, rid, ST.meal, ty === 'T' ? q : 0, ty === 'N' ? q : 0), 'تم حفظ الكمية');
+    if (ok) { delete DRAFT['q' + k]; delete DRAFT['ty' + k]; render(); }
+  } else if (el.dataset.ty) { DRAFT['ty' + el.dataset.tk] = el.dataset.ty; render();
   } else if (el.id === 'bulkReq') {
-    const T = toInt(dv('bT', 0)), N = toInt(dv('bN', 0));
-    if (isNaN(T) || isNaN(N)) return toast(ERR['bad-number'], 'bad');
-    if (!(await confirmBox({ title: 'تطبيق على كل الغرف', text: 'سفري ' + T + ' وغير سفري ' + N + ' لكل غرفة غير مستبعدة ولم يُسجل لها تسليم، بطابق ' + esc(floorName(fid)) + ' (' + MEAL_AR[ST.meal] + ').', ok: 'تطبيق' }))) return;
+    const bq = toInt(dv('bq', 1)), bt = tyOf('bulk', { reqT: 1, reqN: 0 }), T = bt === 'T' ? bq : 0, N = bt === 'N' ? bq : 0;
+    if (isNaN(bq)) return toast(ERR['bad-number'], 'bad');
+    if (!(await confirmBox({ title: 'تطبيق على كل الغرف', text: (T ? 'غير سفري (ترجع) ' + T : 'سفري (ما ترجع) ' + N) + ' لكل غرفة غير مستبعدة ولم يُسجل لها تسليم، بطابق ' + esc(floorName(fid)) + ' (' + MEAL_AR[ST.meal] + ').', ok: 'تطبيق' }))) return;
     await run(el, async () => {
       let n = 0;
       for (const r of roomsOf(fid)) { const v = view(rmOf(r.id, ST.meal)); if (v.excluded || v.status !== 'pending') continue; await OPS.setReq(d, fid, r.id, ST.meal, T, N); n++; }
@@ -916,7 +953,7 @@ function endDaySheet() {
   const l = unreturnedList(), n = l.reduce((s, x) => s + view(x).outT, 0);
   openSheet(sheetHead('إنهاء العمل وبدء يوم جديد') +
     '<div class="alert">سيتم مسح بيانات اليوم: أعداد المرضى، الكميات، التوزيع، الاستلام، الإرجاع، الاستبعادات والسجل. الطوابق والغرف والمستخدمين تبقى.</div>' +
-    (n ? '<div class="alert bad">⚠ ' + n + ' صينية سفري لم ترجع:<br>' + l.slice(0, 15).map((x) => esc(floorName(x.floorId)) + ' / ' + esc(roomOf(x.roomId).number) + ' (' + MEAL_AR[x.meal] + '): ' + view(x).outT).join('<br>') + (l.length > 15 ? '<br>...' : '') + '</div>' +
+    (n ? '<div class="alert bad">⚠ ' + n + ' صينية غير سفري لم ترجع:<br>' + l.slice(0, 15).map((x) => esc(floorName(x.floorId)) + ' / ' + esc(roomOf(x.roomId).number) + ' (' + MEAL_AR[x.meal] + '): ' + view(x).outT).join('<br>') + (l.length > 15 ? '<br>...' : '') + '</div>' +
       '<label>اكتب كلمة مرورك لتأكيد المتابعة رغم ذلك<input type="password" id="edP" dir="ltr"></label>' : '') +
     '<button class="btn danger fill big" id="edGo" type="button">تأكيد إنهاء اليوم</button>'); wireSheet();
   $('edGo').onclick = async () => {
@@ -937,7 +974,7 @@ VIEWS.kitchen = () => {
   let h = mealTabs() + totalsCards(allCounted(ST.meal)) + floorChips(ST.floors);
   const fid = ST.floor, t = allCounted(ST.meal, fid);
   h += '<div class="card"><div class="row"><h3 class="grow">' + esc(floorName(fid)) + ' · ' + MEAL_AR[ST.meal] + '</h3></div>' +
-    '<div class="stats">' + stat('سفري', t.reqT) + stat('غير سفري', t.reqN) + stat('المجموع', t.req) + stat('جُهّز', t.prep) + '</div>' +
+    '<div class="stats">' + stat('غير سفري', t.reqT) + stat('سفري', t.reqN) + stat('المجموع', t.req) + stat('جُهّز', t.prep) + '</div>' +
     '<div class="row"><button class="btn" type="button" id="prFloor">طباعة كشف الطابق</button><button class="btn" type="button" id="prSlips">طباعة قسائم الغرف</button></div></div>';
   h += '<input class="search" data-d="rs" placeholder="بحث عن غرفة" value="' + esc(dv('rs', '')) + '">';
   const q = normDigits(dv('rs', '')).trim();
@@ -945,9 +982,9 @@ VIEWS.kitchen = () => {
   roomsOf(fid).filter((r) => !q || normDigits(r.number).indexOf(q) >= 0).forEach((r) => {
     const v = view(rmOf(r.id, ST.meal)), k = 'p' + r.id + ST.meal;
     if (v.excluded) { h += '<div class="room ex"><div class="rh"><b>غرفة ' + esc(r.number) + '</b><span class="badge plain">مستبعدة' + (v.reason ? ': ' + esc(v.reason) : '') + '</span></div></div>'; return; }
-    h += '<div class="room"><div class="rh"><b>غرفة ' + esc(r.number) + '</b><span class="sm">مطلوب ' + v.req + ' (سفري ' + v.reqT + ' / غير سفري ' + v.reqN + ')</span></div>';
-    if (v.req > 0 && canPrep()) h += '<div class="grid2"><label>جُهّز سفري' + numIn('T' + k, v.prepT) + '</label><label>جُهّز غير سفري' + numIn('N' + k, v.prepN) + '</label></div><div class="row"><button class="btn primary grow" type="button" data-prep="' + r.id + '">حفظ التجهيز</button><button class="btn grow" type="button" data-prepall="' + r.id + '">جُهّز الكل</button></div>';
-    else h += '<div class="sm muted">جُهّز: سفري ' + v.prepT + ' / غير سفري ' + v.prepN + '</div>';
+    h += '<div class="room"><div class="rh"><b>غرفة ' + esc(r.number) + '</b><span class="sm">مطلوب ' + v.req + ' (غير سفري ' + v.reqT + ' / سفري ' + v.reqN + ')</span></div>';
+    if (v.req > 0 && canPrep()) h += '<div class="grid2">' + (v.reqT > 0 ? '<label>جُهّز غير سفري (ترجع)' + numIn('T' + k, v.prepT) + '</label>' : '') + (v.reqN > 0 ? '<label>جُهّز سفري (ما ترجع)' + numIn('N' + k, v.prepN) + '</label>' : '') + '</div><div class="row"><button class="btn primary grow" type="button" data-prep="' + r.id + '">حفظ التجهيز</button><button class="btn grow" type="button" data-prepall="' + r.id + '">جُهّز الكل</button></div>';
+    else h += '<div class="sm muted">جُهّز: غير سفري ' + v.prepT + ' / سفري ' + v.prepN + '</div>';
     h += '</div>';
   });
   return h + '</div>';
@@ -981,10 +1018,10 @@ VIEWS.dist = () => {
     if (v.excluded) h += '<div class="sm muted">الغرفة لا تريد هذه الوجبة' + (v.reason ? ': ' + esc(v.reason) : '') + '</div>';
     else if (v.req <= 0) h += '<div class="sm muted">ما انحددت كمية لهذي الغرفة</div>';
     else {
-      h += '<div class="qty"><span>مطلوب <b>' + v.req + '</b></span><span>سفري <b>' + v.reqT + '</b></span><span>غير سفري <b>' + v.reqN + '</b></span><span>مسلّم <b>' + v.del + '</b></span><span>متبقي <b>' + v.rem + '</b></span></div>';
+      h += '<div class="qty"><span>مطلوب <b>' + v.req + '</b></span><span>غير سفري <b>' + v.reqT + '</b></span><span>سفري <b>' + v.reqN + '</b></span><span>مسلّم <b>' + v.del + '</b></span><span>متبقي <b>' + v.rem + '</b></span></div>';
       if (v.status === 'pending') h += '<div class="row"><button class="btn ok big grow" type="button" data-full="' + r.id + '">استلام كامل</button><button class="btn big grow" type="button" data-dl="' + r.id + '">حالة أخرى</button></div>';
       else h += '<div class="sm muted">' + esc(rm.byName || '') + ' · ' + fmtTime(rm.ts) + (v.note ? ' · ' + esc(v.note) : '') + '</div><button class="btn big" type="button" data-dl="' + r.id + '">تعديل الحالة</button>';
-      if (v.delT > 0) h += '<div class="trays' + (v.outT ? ' warn' : '') + '">سفري: مسلّم ' + v.delT + ' · راجع ' + v.retT + ' · لم يرجع <b>' + v.outT + '</b>' + (v.outT ? ' <button class="btn" type="button" data-ret="' + r.id + '">تسجيل إرجاع</button>' : ' ✓') + '</div>';
+      if (v.delT > 0) h += '<div class="trays' + (v.outT ? ' warn' : '') + '">غير سفري: مسلّم ' + v.delT + ' · راجع ' + v.retT + ' · لم يرجع <b>' + v.outT + '</b>' + (v.outT ? ' <button class="btn" type="button" data-ret="' + r.id + '">تسجيل إرجاع</button>' : ' ✓') + '</div>';
     }
     h += '</div>';
   });
@@ -993,7 +1030,7 @@ VIEWS.dist = () => {
 
 VIEWS.unret = () => {
   const l = unreturnedList().filter((x) => myFloors().some((f) => f.id === x.floorId));
-  if (!l.length) return '<div class="empty">✓ كل الصواني السفري رجعت</div>';
+  if (!l.length) return '<div class="empty">✓ كل الصواني الغير سفري رجعت</div>';
   return '<div class="rooms">' + l.map((x) => { const v = view(x); return '<div class="room big"><div class="rh"><b>' + esc(floorName(x.floorId)) + ' / غرفة ' + esc(roomOf(x.roomId).number) + '</b><span class="badge warn">' + MEAL_AR[x.meal] + '</span></div><div class="trays warn">لم يرجع <b>' + v.outT + '</b> من ' + v.delT + ' <button class="btn" type="button" data-ret="' + x.id + '" data-u="1">تسجيل إرجاع</button></div></div>'; }).join('') + '</div>';
 };
 
@@ -1012,9 +1049,9 @@ function deliverSheet(fid, rid, meal) {
   const r = roomOf(rid), rm = rmOf(rid, meal), v = view(rm);
   const sb = (st, lab) => '<button class="btn big' + (v.status === st ? ' primary' : '') + '" type="button" data-st="' + st + '">' + lab + '</button>';
   openSheet(sheetHead('غرفة ' + r.number + ' · ' + MEAL_AR[meal]) +
-    '<div class="qty"><span>مطلوب <b>' + v.req + '</b></span><span>سفري <b>' + v.reqT + '</b></span><span>غير سفري <b>' + v.reqN + '</b></span></div><div>الحالة الحالية: ' + badge(v.status) + '</div>' +
+    '<div class="qty"><span>مطلوب <b>' + v.req + '</b></span><span>غير سفري <b>' + v.reqT + '</b></span><span>سفري <b>' + v.reqN + '</b></span></div><div>الحالة الحالية: ' + badge(v.status) + '</div>' +
     '<div class="stack">' + sb('full', 'تم الاستلام بالكامل') + sb('none', 'لم يتم الاستلام') + sb('refused', 'رفضت الغرفة استلام الطعام') + sb('notwant', 'الغرفة لا تريد الطعام') + sb('unreachable', 'لم يتم الوصول إلى الغرفة') + sb('empty', 'الغرفة فارغة') + '</div>' +
-    '<div class="card"><b>استلام جزئي</b><div class="grid2"><label>سفري مسلّم<input class="num" id="pT" inputmode="numeric" value="' + v.delT + '"></label><label>غير سفري مسلّم<input class="num" id="pN" inputmode="numeric" value="' + v.delN + '"></label></div><button class="btn warn big" type="button" data-st="partial">تسجيل استلام جزئي</button></div>' +
+    '<div class="card"><b>استلام جزئي</b><div class="grid2">' + (v.reqT > 0 ? '<label>غير سفري (ترجع) مسلّم<input class="num" id="pT" inputmode="numeric" value="' + v.delT + '"></label>' : '<input type="hidden" id="pT" value="0">') + (v.reqN > 0 ? '<label>سفري (ما ترجع) مسلّم<input class="num" id="pN" inputmode="numeric" value="' + v.delN + '"></label>' : '<input type="hidden" id="pN" value="0">') + '</div><button class="btn warn big" type="button" data-st="partial">تسجيل استلام جزئي</button></div>' +
     '<label>ملاحظات<input id="dNote" value="' + esc(v.note) + '"></label>' +
     (v.status !== 'pending' ? '<button class="btn danger big" type="button" data-st="reset">تراجع (إرجاع لبانتظار التسليم)</button>' : '')); wireSheet();
   Array.prototype.forEach.call($('sheetBody').querySelectorAll('[data-st]'), (b) => b.addEventListener('click', async () => {
@@ -1032,7 +1069,7 @@ function returnSheet(fid, rid, meal) {
   const body = () => {
     const vv = view(rmOf(rid, meal));
     return sheetHead('إرجاع صواني · غرفة ' + r.number + ' · ' + MEAL_AR[meal]) +
-      '<div class="qty"><span>مسلّم سفري <b>' + vv.delT + '</b></span><span>راجع <b>' + vv.retT + '</b></span><span>لم يرجع <b>' + vv.outT + '</b></span></div>' +
+      '<div class="qty"><span>مسلّم غير سفري <b>' + vv.delT + '</b></span><span>راجع <b>' + vv.retT + '</b></span><span>لم يرجع <b>' + vv.outT + '</b></span></div>' +
       (vv.outT > 0 ? '<div class="stepper"><button class="btn big" type="button" id="qm">−</button><b id="qv">' + qty + '</b><button class="btn big" type="button" id="qp">+</button></div><button class="btn primary big" id="qGo" type="button">تسجيل الإرجاع</button>' : '<div class="alert ok">✓ رجعت كل الصواني</div>') +
       '<h4>سجل الإرجاع</h4>' + (hist().map((l) => '<div class="lg">' + l.qty + ' صينية · ' + esc(l.name) + ' · ' + fmtTime(l.ts) + '</div>').join('') || '<div class="muted">ماكو</div>');
   };
@@ -1056,7 +1093,7 @@ function returnSheet(fid, rid, meal) {
 const REPORTS = [
   ['breakfast', 'تقرير الفطور'], ['lunch', 'تقرير الغداء'], ['dinner', 'تقرير العشاء'],
   ['byfloor', 'حسب الطابق'], ['byroom', 'حسب الغرفة'], ['notrecv', 'الغرف التي لم تستلم'],
-  ['partial', 'الاستلام الجزئي'], ['outT', 'سفري لم يرجع'], ['retT', 'سفري رجع'], ['nonT', 'غير سفري']
+  ['partial', 'الاستلام الجزئي'], ['outT', 'غير سفري لم يرجع'], ['retT', 'غير سفري رجع'], ['nonT', 'سفري']
 ];
 let repType = 'lunch';
 const roomName = (x) => { const r = roomOf(x.roomId); return r ? r.number : '—'; };
@@ -1069,7 +1106,7 @@ function buildReport(type) {
   const live = ST.rm.filter((x) => roomOf(x.roomId));
   const act = live.filter((x) => !x.excluded && view(x).req > 0);
   if (MEALS.indexOf(type) >= 0) {
-    cols = ['الطابق', 'الغرفة', 'سفري مطلوب', 'غير سفري مطلوب', 'المطلوب', 'المجهز', 'المسلّم', 'المتبقي', 'الحالة', 'العامل', 'الوقت'];
+    cols = ['الطابق', 'الغرفة', 'غير سفري مطلوب', 'سفري مطلوب', 'المطلوب', 'المجهز', 'المسلّم', 'المتبقي', 'الحالة', 'العامل', 'الوقت'];
     sortRm(live.filter((x) => x.meal === type && (view(x).req > 0 || x.excluded))).forEach((x) => {
       const v = view(x);
       rows.push([floorName(x.floorId), roomName(x), x.excluded ? 0 : v.reqT, x.excluded ? 0 : v.reqN, x.excluded ? 0 : v.req, v.prep, v.del, x.excluded ? 0 : v.rem, x.excluded ? 'مستبعدة' + (v.reason ? ': ' + v.reason : '') : lab(x), x.byName || '', fmtTime(x.ts)]);
@@ -1077,19 +1114,19 @@ function buildReport(type) {
     const t = sum(live.filter((x) => x.meal === type));
     foot = ['الإجمالي', '', t.reqT, t.reqN, t.req, t.prep, t.del, t.rem, '', '', ''];
   } else if (type === 'byfloor') {
-    cols = ['الطابق', 'الوجبة', 'الراقدين', 'المغادرين', 'المطلوب', 'المجهز', 'الموزع', 'المستلم', 'المتبقي', 'سفري لم يرجع', 'غير سفري موزع'];
+    cols = ['الطابق', 'الوجبة', 'الراقدين', 'المغادرين', 'المطلوب', 'المجهز', 'الموزع', 'المستلم', 'المتبقي', 'غير سفري لم يرجع', 'سفري موزع'];
     ST.floors.forEach((f) => MEALS.forEach((m) => { const t = allCounted(m, f.id), d = fdOf(f.id); rows.push([f.name, MEAL_AR[m], d.inpatients, d.leaving, t.req, t.prep, t.del, t.recv, t.rem, t.outT, t.delN]); }));
   } else if (type === 'byroom') {
-    cols = ['الطابق', 'الغرفة', 'الوجبة', 'سفري', 'غير سفري', 'المطلوب', 'المسلّم', 'المتبقي', 'الحالة'];
+    cols = ['الطابق', 'الغرفة', 'الوجبة', 'غير سفري', 'سفري', 'المطلوب', 'المسلّم', 'المتبقي', 'الحالة'];
     sortRm(live.filter((x) => view(x).req > 0 || x.excluded)).forEach((x) => { const v = view(x); rows.push([floorName(x.floorId), roomName(x), MEAL_AR[x.meal], v.reqT, v.reqN, v.req, v.del, v.rem, x.excluded ? 'مستبعدة' : lab(x)]); });
   } else if (type === 'notrecv') {
     cols = ['الطابق', 'الغرفة', 'الوجبة', 'المطلوب', 'الحالة', 'العامل', 'الوقت', 'ملاحظات'];
     sortRm(act.filter((x) => ['full', 'partial'].indexOf(view(x).status) < 0)).forEach((x) => rows.push([floorName(x.floorId), roomName(x), MEAL_AR[x.meal], view(x).req, lab(x), x.byName || '', fmtTime(x.ts), x.note || '']));
   } else if (type === 'partial') {
-    cols = ['الطابق', 'الغرفة', 'الوجبة', 'المطلوب', 'المسلّم', 'المتبقي', 'سفري مسلّم', 'غير سفري مسلّم', 'العامل', 'الوقت', 'ملاحظات'];
+    cols = ['الطابق', 'الغرفة', 'الوجبة', 'المطلوب', 'المسلّم', 'المتبقي', 'غير سفري مسلّم', 'سفري مسلّم', 'العامل', 'الوقت', 'ملاحظات'];
     sortRm(act.filter((x) => x.status === 'partial')).forEach((x) => { const v = view(x); rows.push([floorName(x.floorId), roomName(x), MEAL_AR[x.meal], v.req, v.del, v.rem, v.delT, v.delN, x.byName || '', fmtTime(x.ts), x.note || '']); });
   } else if (type === 'outT') {
-    cols = ['الطابق', 'الغرفة', 'الوجبة', 'سفري مسلّم', 'راجع', 'لم يرجع', 'العامل', 'وقت التسليم'];
+    cols = ['الطابق', 'الغرفة', 'الوجبة', 'غير سفري مسلّم', 'راجع', 'لم يرجع', 'العامل', 'وقت التسليم'];
     sortRm(act.filter((x) => view(x).outT > 0)).forEach((x) => { const v = view(x); rows.push([floorName(x.floorId), roomName(x), MEAL_AR[x.meal], v.delT, v.retT, v.outT, x.byName || '', fmtTime(x.ts)]); });
     foot = ['الإجمالي', '', '', rows.reduce((s, r) => s + r[3], 0), rows.reduce((s, r) => s + r[4], 0), rows.reduce((s, r) => s + r[5], 0), '', ''];
   } else if (type === 'retT') {
@@ -1097,7 +1134,7 @@ function buildReport(type) {
     ST.log.filter((l) => l.action === 'return').sort((a, b) => a.ts - b.ts).forEach((l) => rows.push([floorName(l.floorId), (roomOf(l.roomId) || {}).number || '—', MEAL_AR[l.meal] || '', l.qty, l.name, fmtTime(l.ts)]));
     foot = ['الإجمالي', '', '', rows.reduce((s, r) => s + r[3], 0), '', ''];
   } else if (type === 'nonT') {
-    cols = ['الطابق', 'الغرفة', 'الوجبة', 'غير سفري مطلوب', 'غير سفري مسلّم', 'الحالة'];
+    cols = ['الطابق', 'الغرفة', 'الوجبة', 'سفري مطلوب', 'سفري مسلّم', 'الحالة'];
     sortRm(act.filter((x) => view(x).reqN > 0)).forEach((x) => { const v = view(x); rows.push([floorName(x.floorId), roomName(x), MEAL_AR[x.meal], v.reqN, v.delN, lab(x)]); });
     foot = ['الإجمالي', '', '', rows.reduce((s, r) => s + r[3], 0), rows.reduce((s, r) => s + r[4], 0), ''];
   }
@@ -1132,13 +1169,13 @@ function printFloorSheet(fid, meal) {
   const rows = roomsOf(fid).map((r) => ({ r, v: view(rmOf(r.id, meal)) }));
   const t = allCounted(meal, fid);
   printHtml('<h1>كشف تجهيز ' + esc(MEAL_AR[meal]) + ' — ' + esc(floorName(fid)) + '</h1><div class="pm">' + esc(reportMeta()) + '</div>' +
-    '<table><thead><tr><th>الغرفة</th><th>سفري</th><th>غير سفري</th><th>المجموع</th><th>ملاحظة</th></tr></thead><tbody>' +
+    '<table><thead><tr><th>الغرفة</th><th>غير سفري</th><th>سفري</th><th>المجموع</th><th>ملاحظة</th></tr></thead><tbody>' +
     rows.filter((x) => x.v.excluded || x.v.req > 0).map((x) => '<tr><td>' + esc(x.r.number) + '</td><td>' + (x.v.excluded ? '—' : x.v.reqT) + '</td><td>' + (x.v.excluded ? '—' : x.v.reqN) + '</td><td>' + (x.v.excluded ? 0 : x.v.req) + '</td><td>' + (x.v.excluded ? 'مستبعدة' + (x.v.reason ? ': ' + esc(x.v.reason) : '') : '') + '</td></tr>').join('') +
     '<tr class="tot"><td>الإجمالي</td><td>' + t.reqT + '</td><td>' + t.reqN + '</td><td>' + t.req + '</td><td></td></tr></tbody></table>');
 }
 function printSlips(fid, meal) {
   const l = roomsOf(fid).map((r) => ({ r, v: view(rmOf(r.id, meal)) })).filter((x) => !x.v.excluded && x.v.req > 0);
-  printHtml('<div class="slips">' + (l.map((x) => '<div class="slip"><b>' + esc(floorName(fid)) + ' — غرفة ' + esc(x.r.number) + '</b><div>' + esc(MEAL_AR[meal]) + '</div><div>سفري: ' + x.v.reqT + '</div><div>غير سفري: ' + x.v.reqN + '</div><div>المجموع: ' + x.v.req + '</div></div>').join('') || '<div class="empty">ماكو قسائم</div>') + '</div>');
+  printHtml('<div class="slips">' + (l.map((x) => '<div class="slip"><b>' + esc(floorName(fid)) + ' — غرفة ' + esc(x.r.number) + '</b><div>' + esc(MEAL_AR[meal]) + '</div><div>غير سفري: ' + x.v.reqT + '</div><div>سفري: ' + x.v.reqN + '</div><div>المجموع: ' + x.v.req + '</div></div>').join('') || '<div class="empty">ماكو قسائم</div>') + '</div>');
 }
 
 /* ---------- Excel: ملف xlsx حقيقي بدون مكتبات (ZIP بدون ضغط) ---------- */
